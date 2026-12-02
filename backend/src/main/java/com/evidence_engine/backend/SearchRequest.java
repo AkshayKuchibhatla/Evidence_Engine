@@ -21,8 +21,14 @@ public record SearchRequest(
     public enum Status { PENDING, RUNNING, COMPLETED, FAILED }
     
     public SearchRequest withPlan(QueryPlan plan) {
+        return withPlans(List.of(plan));
+    }
+
+    // Saves all the AI's queries (one per line) and the library link of the first, main query.
+    public SearchRequest withPlans(List<QueryPlan> plans) {
+        String allQueries = plans.stream().map(QueryPlan::booleanQuery).collect(Collectors.joining("\n"));
         return new SearchRequest(id, thesis, reason, Status.COMPLETED, createdAt,
-                plan.booleanQuery(), plan.gmuSearchUrl(), null, null);
+                allQueries, plans.get(0).gmuSearchUrl(), null, null);
     }
 
     public SearchRequest failed(String message) {
