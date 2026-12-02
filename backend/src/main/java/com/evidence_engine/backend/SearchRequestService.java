@@ -211,34 +211,64 @@ public class SearchRequestService {
 				request.status(), request.thesis().length(), request.reason().length());
 		log.debug("Search request id={} thesis=\"{}\"", request.id(), request.thesis());
 
-		// Hand off to the AI agent: thesis + reason -> search queries (issue #17)
+		// Hand off to the AI agent: thesis + reason -> search queries
+		List<QueryPlan> plans = List.of();
 		try {
-			QueryPlan plan = queryPlanner.plan(request.thesis(), request.reason());
-			request = request.withPlan(plan);
-			log.info("Queries ready id={} model={} query={}", request.id(), plan.model(), request.query());
+			plans = queryPlanner.plan(request.thesis(), request.reason());
+			request = request.withPlans(plans);
+			log.info("Queries ready id={} model={} count={} queries={}", request.id(), plans.get(0).model(),
+					plans.size(), request.query().replace("\n", " || "));
 		} catch (AiException e) {
 			request = request.failed(e.getMessage());
 			log.warn("Query planning failed id={}: {}", request.id(), e.getMessage());
 		}
 
 		if (request.status() != SearchRequest.Status.FAILED) {
-			try {
-			    String apiUrl = toPrimoApiUrl(request.gmuSearchUrl());
-			    String response = sendGet(apiUrl);
-			    List<Source> sources = parseSources(response);
-			    request = request.withSources(sources);
-			    log.info("Library search done id={} sources={}", request.id(), sources.size());
-			} catch (IOException | IllegalArgumentException e) {
-			    // IllegalArgumentException = Primo sent back something that isn't valid JSON
-			    request = request.failed("Library search failed: " + e.getMessage());
-			    log.warn("Library search failed id={}: {}", request.id(), e.getMessage());
-			}
+			request = searchLibrary(request, plans);
 		}
 
 		repository.update(request); // save the updated version
 		return request;
 	}
 
+	/**
+	 * Runs every query against the library and merges the results.
+	 * A source found by several queries appears once.
+	 * The request only fails if every query fails.
+	 */
+	private SearchRequest searchLibrary(SearchRequest request, List<QueryPlan> plans) {
+		Map<String, Source> merged = new LinkedHashMap<>();
+		List<String> errors = new ArrayList<>();
+
+		for (QueryPlan plan : plans) {
+			try {
+				String response = sendGet(toPrimoApiUrl(plan.gmuSearchUrl()));
+				List<Source> found = parseSources(response);
+				for (Source source : found) {
+					merged.putIfAbsent(sourceKey(source), source);
+				}
+				log.info("Library search id={} query={} found={}", request.id(), plan.booleanQuery(), found.size());
+			} catch (IOException | IllegalArgumentException e) {
+				// IllegalArgumentException = Primo sent back something that isn't valid JSON
+				errors.add(e.getMessage());
+				log.warn("Library search failed id={} query={}: {}", request.id(), plan.booleanQuery(), e.getMessage());
+			}
+		}
+
+		if (errors.size() == plans.size()) {
+			return request.failed("Library search failed: " + errors.get(0));
+		}
+		log.info("Library search done id={} queries={} sources={}", request.id(), plans.size(), merged.size());
+		return request.withSources(new ArrayList<>(merged.values()));
+	}
+
+	// Same DOI (or same title when there is no DOI) means the same article.
+	private static String sourceKey(Source source) {
+		String doi = source.doi() == null ? "" : source.doi().trim();
+		String key = doi.isEmpty() ? source.title() : doi;
+		return key == null ? "" : key.trim().toLowerCase();
+	}
+	
 	public Optional<SearchRequest> find(UUID id) {
 		return repository.findById(id);
 	}
