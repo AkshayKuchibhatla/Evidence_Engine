@@ -2,7 +2,7 @@ package com.evidence_engine.backend;
 
 import com.evidence_engine.ai.QueryPlan;
 import com.evidence_engine.ai.Source;
-
+import java.util.stream.Collectors;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
