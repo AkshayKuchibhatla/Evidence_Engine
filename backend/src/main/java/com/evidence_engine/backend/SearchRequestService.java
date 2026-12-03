@@ -24,12 +24,13 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.StringJoiner;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import com.evidence_engine.ai.QueryPlan;
 import com.evidence_engine.ai.QueryPlanner;
 import com.evidence_engine.ai.AiException;
 import com.evidence_engine.ai.Json;
 import com.evidence_engine.ai.Source;
+import com.evidence_engine.ai.RankingResult;
+import com.evidence_engine.ai.SourceRanker;
 
 @Service
 public class SearchRequestService {
@@ -38,11 +39,13 @@ public class SearchRequestService {
 	
 	private final SearchRequestRepository repository;
 	private final QueryPlanner queryPlanner;
+	private final SourceRanker sourceRanker;
 
-	// Spring passes in the QueryPlanner bean from AiConfig and the repository automatically
-	public SearchRequestService(QueryPlanner queryPlanner, SearchRequestRepository repository) {
+	// Spring passes in the AI beans from AiConfig and the repository automatically
+	public SearchRequestService(QueryPlanner queryPlanner, SourceRanker sourceRanker, SearchRequestRepository repository) {
 		this.queryPlanner = queryPlanner;
 		this.repository = repository;
+		this.sourceRanker = sourceRanker;
 	}
 
 	/** Reads an InputStream fully into a String. */
@@ -226,12 +229,17 @@ public class SearchRequestService {
 			    String apiUrl = toPrimoApiUrl(request.gmuSearchUrl());
 			    String response = sendGet(apiUrl);
 			    List<Source> sources = parseSources(response);
-			    request = request.withSources(sources);
 			    log.info("Library search done id={} sources={}", request.id(), sources.size());
-			} catch (IOException | IllegalArgumentException e) {
+
+			    // Step 3: score every source and order them, #1 = strongest support
+			    RankingResult ranking = sourceRanker.rank(request.thesis(), request.reason(), sources);
+			    request = request.withSources(ranking.sources());
+			    log.info("Ranking done id={} model={} {}", request.id(), ranking.model(), ranking.message());
+			} catch (IOException | IllegalArgumentException | AiException e) {
 			    // IllegalArgumentException = Primo sent back something that isn't valid JSON
-			    request = request.failed("Library search failed: " + e.getMessage());
-			    log.warn("Library search failed id={}: {}", request.id(), e.getMessage());
+			    // AiException = Groq failed or gave an unusable answer while ranking
+			    request = request.failed("Search failed: " + e.getMessage());
+			    log.warn("Search failed id={}: {}", request.id(), e.getMessage());
 			}
 		}
 

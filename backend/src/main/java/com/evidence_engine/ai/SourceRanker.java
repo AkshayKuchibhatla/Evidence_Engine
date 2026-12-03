@@ -11,237 +11,244 @@ import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** Step 2: picks the top 5 results with one quote each (reasoning model). Fake quotes are dropped. */
+/**
+ * Step 2: scores EVERY library result 0-10 for how well it supports the reason,
+ * best first.
+ */
 public class SourceRanker {
 
-    public static final String DEFAULT_MODEL = "openai/gpt-oss-120b";
-    public static final int TOP_N = 5;
+	public static final String DEFAULT_MODEL = "openai/gpt-oss-120b";
 
-    private static final int MIN_SCORE = 6;
-    private static final int MAX_CANDIDATES = 25;
-    private static final int MAX_ABSTRACT_LENGTH = 1500;
-    private static final int MIN_QUOTE_LENGTH = 20;
-    private static final int MAX_QUOTE_LENGTH = 400;
+	private static final int STRONG_SCORE = 6; // 6+ = clear support
+	private static final int MAX_CANDIDATES = 25;
+	private static final int MAX_ABSTRACT_LENGTH = 2500;
+	private static final int ABSTRACT_HEAD = 900; // background and aim; the rest goes to the ending
+	private static final int MAX_WHY_LENGTH = 220;
 
-    private static final String INSTRUCTIONS = """
-            You check library sources for a college student's essay.
-            You will get the student's thesis, ONE reason that supports it, and a numbered list
-            of sources (title, year, abstract).
+	private static final String INSTRUCTIONS = """
+			You rank library sources for a college student's essay.
+			You will get the student's THESIS (the overall claim), ONE REASON that supports it,
+			the current year, and a list of sources (id, title, year, abstract).
 
-            Pick the sources whose abstract gives evidence for the REASON. Being on the same
-            general topic is not enough. Skip sources that are off topic or argue against it.
+			STEP 1. Before scoring, work out (do not write this in your answer):
+			- The thesis context: the subject, the people, and the place or setting the thesis is about.
+			- The reason's claim: what causes or affects what, and in which direction
+			  (for example "more sleep -> better grades").
 
-            For each source you pick:
-            - "quote": copy ONE sentence (or part of one sentence) from its abstract, word for word.
-              Don't reword it, don't join sentences, don't use "...". Under 50 words.
-            - "why": one sentence on how the quote supports the reason.
-            - "score": 0-10. 10 = direct evidence for the reason, 6 = clear but indirect support,
-              below 6 = weak.
+			STEP 2. For every source, judge two things:
+			- Reason support: does the abstract give evidence for that claim, with the same
+			  cause, effect and direction?
+			- Thesis fit: is the study about the same subject, people and setting as the thesis?
 
-            Pick at most 5, best first. If none of the sources really support the reason,
-            return an empty list.
+			STEP 3. Give every source a score from 0 to 10 using this scale.
+			The examples are for: Thesis "Schools should start later in the morning." /
+			Reason "Teenagers who get more sleep perform better academically."
+			9-10 = Reports findings that directly show the claim, in the thesis context.
+			       "A study of 3,000 US high school students found those sleeping 8+ hours had higher GPAs." -> 9
+			7-8  = Clear evidence for the claim, but less direct: a related measure, a close but not exact
+			       context, or a review that states the conclusion without study results.
+			       "A review concludes that sleep loss in adolescents harms attention and learning." -> 7
+			5-6  = Real evidence for the claim, but in a clearly different context (other age group,
+			       country, setting or field).
+			       "College students who slept more scored higher on final exams." -> 6
+			3-4  = Right subject or context, but no evidence for the claim.
+			       "This paper describes school start time policies in Virginia." -> 3
+			2    = Mixed results, or finds no effect.
+			       "Found no link between sleep duration and grades." -> 2
+			1    = Finds the opposite of the claim.
+			0    = Off topic.
 
-            Answer with JSON only, like this:
-            {"picks": [{"id": "S1", "quote": "...", "why": "...", "score": 8}]}""";
+			Limits (these override the scale):
+			- 9-10 needs BOTH strong reason support AND a good thesis fit.
+			- Strong support in a clearly different context: at most 7.
+			- Right context but no evidence for the reason: at most 4.
+			- No abstract (judged by title only): at most 4.
+			- An abstract that only says what the paper "examines", "explores" or "discusses",
+			  without reporting any result: at most 6.
 
-    private final GroqClient groq;
-    private final String model;
+			Evidence quality:
+			- Prefer sources that report results (numbers, "found", "showed", "increased") over
+			  sources that only describe a topic.
+			- Prefer empirical studies, reviews and meta-analyses over commentary, opinion and
+			  theory papers that seem equally relevant.
+			- If the topic changes quickly (social media, AI, smartphones, remote work, online
+			  learning), add up to 1 point for studies from the last 5 years. For stable topics,
+			  ignore the year. This never lifts a score above the limits.
 
-    public SourceRanker(GroqClient groq) {
-        this(groq, DEFAULT_MODEL);
-    }
+			Be fair and consistent:
+			- Use ONLY the title, year and abstract shown. Don't use anything you might know about
+			  the paper, its authors or its journal, and don't assume results the abstract doesn't state.
+			- The order of the list means nothing. A source near the top is not better.
+			- Compare the sources with each other before deciding. The single most convincing
+			  source should get the highest score. Use the full 0-10 range, and give different
+			  scores when sources differ in strength. Give equal scores only when they really are equal.
+			- If a source's title and abstract are not in English, score it 0 and write "Not in English."
 
-    public SourceRanker(GroqClient groq, String model) {
-        this.groq = groq;
-        this.model = model == null || model.isBlank() ? DEFAULT_MODEL : model;
-    }
+			For each source write "why": ONE sentence of 25 words or fewer, written for the student.
+			- Name the specific finding from the abstract, with a number if the abstract gives one.
+			- If thesis fit lowered the score, name the mismatch ("..., but studies college students").
+			- Start with "Mixed results:" or "Finds the opposite:" when that is the reason for a low score.
+			- For a source with no abstract, write "No abstract; judged by title only."
+			Examples:
+			"Teens sleeping 8+ hours earned higher GPAs, directly supporting the reason."
+			"Sleep predicted exam scores, but the study covers college students, not teenagers."
+			"Mixed results: sleep improved attention but showed no effect on grades."
 
-    public RankingResult rank(String thesis, String reason, List<Source> results) {
-        // Ids S1, S2... for the AI; skip duplicates and no-abstract results.
-        Map<String, Source> candidates = new LinkedHashMap<>();
-        Set<String> seen = new HashSet<>();
-        for (Source source : results) {
-            if (candidates.size() == MAX_CANDIDATES) {
-                break;
-            }
-            String text = cleanText(source.abstractText());
-            if (text.length() < 50) {
-                continue;
-            }
-            String key = source.doi() != null && !source.doi().isBlank()
-                    ? source.doi().toLowerCase(Locale.ROOT)
-                    : cleanText(source.title()).toLowerCase(Locale.ROOT);
-            if (seen.add(key)) {
-                candidates.put("S" + (candidates.size() + 1), source);
-            }
-        }
+			Answer with JSON only, with exactly one entry per source, like this:
+			{"scores": [{"id": "S1", "score": 8, "why": "..."}, {"id": "S2", "score": 3, "why": "..."}]}""";
 
-        if (candidates.isEmpty()) {
-            return notEnough("The library search didn't return any sources with an abstract to check.",
-                    groq.hasKey() ? model : "mock");
-        }
+	private final GroqClient groq;
+	private final String model;
 
-        List<RankedSource> picks;
-        String modelUsed;
-        if (groq.hasKey()) {
-            Map<String, Object> answer = groq.askForJson(model, INSTRUCTIONS,
-                    buildMessage(thesis, reason, candidates), "medium");
-            picks = checkPicks(answer, candidates);
-            modelUsed = model;
-        } else {
-            picks = fakeAi(reason, candidates);
-            modelUsed = "mock (set GROQ_API_KEY to use the AI)";
-        }
+	public SourceRanker(GroqClient groq) {
+		this(groq, DEFAULT_MODEL);
+	}
 
-        if (picks.isEmpty()) {
-            return notEnough("Not enough evidence: none of the " + candidates.size()
-                    + " sources clearly support this reason. Try rewording it or making it broader.", modelUsed);
-        }
-        return new RankingResult(true, picks,
-                "Found " + picks.size() + " source" + (picks.size() == 1 ? "" : "s") + " that support this reason.",
-                modelUsed);
-    }
+	public SourceRanker(GroqClient groq, String model) {
+		this.groq = groq;
+		this.model = model == null || model.isBlank() ? DEFAULT_MODEL : model;
+	}
 
-    private static String buildMessage(String thesis, String reason, Map<String, Source> candidates) {
-        StringBuilder message = new StringBuilder()
-                .append("Thesis: ").append(thesis).append('\n')
-                .append("Reason: ").append(reason).append("\n\nSources:\n");
-        candidates.forEach((id, source) -> {
-            String text = cleanText(source.abstractText());
-            if (text.length() > MAX_ABSTRACT_LENGTH) {
-                text = text.substring(0, MAX_ABSTRACT_LENGTH) + " [cut off]";
-            }
-            message.append("\n[").append(id).append("] ").append(cleanText(source.title()));
-            if (source.year() != null && !source.year().isBlank()) {
-                message.append(" (").append(source.year()).append(')');
-            }
-            message.append("\nAbstract: ").append(text).append('\n');
-        });
-        return message.toString();
-    }
+	public RankingResult rank(String thesis, String reason, List<Source> results) {
+		// Ids S1, S2... for the AI. Only exact duplicates are skipped; sources without
+		// an abstract stay in.
+		Map<String, Source> candidates = new LinkedHashMap<>();
+		Set<String> seen = new HashSet<>();
+		for (Source source : results) {
+			if (candidates.size() == MAX_CANDIDATES) {
+				break;
+			}
+			String key = source.doi() != null && !source.doi().isBlank() ? source.doi().toLowerCase(Locale.ROOT)
+					: cleanText(source.title()).toLowerCase(Locale.ROOT);
+			if (seen.add(key)) {
+				candidates.put("S" + (candidates.size() + 1), source);
+			}
+		}
 
-    // Keep real sources with real quotes and good scores.
-    static List<RankedSource> checkPicks(Map<String, Object> answer, Map<String, Source> candidates) {
-        List<RankedSource> picks = new ArrayList<>();
-        Set<String> used = new HashSet<>();
+		String modelUsed = groq.hasKey() ? model : "mock (set GROQ_API_KEY to use the AI)";
+		if (candidates.isEmpty()) {
+			return new RankingResult(false, List.of(), "The library search didn't return any sources.", modelUsed);
+		}
 
-        for (Object item : Json.asList(answer.get("picks"))) {
-            Map<String, Object> pick = Json.asMap(item);
-            String id = Json.asString(pick.get("id")).trim().toUpperCase(Locale.ROOT);
-            Source source = candidates.get(id);
-            if (source == null || used.contains(id)) {
-                continue;
-            }
+		List<RankedSource> ranked;
+		if (groq.hasKey()) {
+			Map<String, Object> answer = groq.askForJson(model, INSTRUCTIONS, buildMessage(thesis, reason, candidates),
+					"medium");
+			ranked = checkScores(answer, candidates);
+		} else {
+			ranked = fakeAi(reason, candidates);
+		}
 
-            int score = toScore(pick.get("score"));
-            String quote = Json.asString(pick.get("quote")).trim();
-            String why = Json.asString(pick.get("why")).trim();
-            if (score < MIN_SCORE || !quoteIsReal(quote, source.abstractText())) {
-                continue;
-            }
+		long strong = ranked.stream().filter(r -> r.score() >= STRONG_SCORE).count();
+		String message = strong == 0
+				? "None of the sources clearly support this reason. Try rewording it or making it broader."
+				: strong + " of " + ranked.size() + " sources clearly support this reason.";
+		return new RankingResult(strong > 0, ranked, message, modelUsed);
+	}
 
-            used.add(id);
-            picks.add(new RankedSource(source, stripOuterQuotes(quote), why, score));
-        }
+	private static String buildMessage(String thesis, String reason, Map<String, Source> candidates) {
+		StringBuilder message = new StringBuilder().append("Thesis: ").append(thesis).append('\n').append("Reason: ")
+				.append(reason).append("Current year: ").append(java.time.Year.now().getValue())
+				.append("\n\nSources:\n");
+		candidates.forEach((id, source) -> {
+			String text = cleanText(source.abstractText());
+			if (text.isEmpty()) {
+				text = "(no abstract available)";
+			} else if (text.length() > MAX_ABSTRACT_LENGTH) {
+				// Keep the start (topic) and the end (results and conclusions); drop the
+				// middle.
+				int tail = MAX_ABSTRACT_LENGTH - ABSTRACT_HEAD;
+				text = text.substring(0, ABSTRACT_HEAD) + " [...] " + text.substring(text.length() - tail);
+			}
+			message.append("\n[").append(id).append("] ").append(cleanText(source.title()));
+			if (source.year() != null && !source.year().isBlank()) {
+				message.append(" (").append(source.year()).append(')');
+			}
+			message.append("\nAbstract: ").append(text).append('\n');
+		});
+		return message.toString();
+	}
 
-        // Best first.
-        picks.sort(Comparator.comparingInt(RankedSource::score).reversed());
-        return picks.size() > TOP_N ? new ArrayList<>(picks.subList(0, TOP_N)) : picks;
-    }
+	/**
+	 * Turns the AI's answer into a list with EVERY candidate, highest score first.
+	 */
+	static List<RankedSource> checkScores(Map<String, Object> answer, Map<String, Source> candidates) {
+		if (!(answer.get("scores") instanceof List)) {
+			throw new AiException("The AI's answer was missing scores");
+		}
 
-    /** Quote appears word for word in the abstract. */
-    static boolean quoteIsReal(String quote, String abstractText) {
-        String q = normalize(stripOuterQuotes(quote));
-        if (q.length() < MIN_QUOTE_LENGTH || q.length() > MAX_QUOTE_LENGTH
-                || q.contains("...") || q.contains("…")) {
-            return false;
-        }
-        return normalize(cleanText(abstractText)).contains(q);
-    }
+		Map<String, RankedSource> byId = new LinkedHashMap<>();
+		for (Object item : Json.asList(answer.get("scores"))) {
+			Map<String, Object> entry = Json.asMap(item);
+			String id = Json.asString(entry.get("id")).trim().toUpperCase(Locale.ROOT);
+			Source source = candidates.get(id);
+			if (source == null || byId.containsKey(id)) {
+				continue; // unknown or repeated id
+			}
+			int score = Math.max(0, Math.min(10, toScore(entry.get("score"))));
+			String why = cut(Json.asString(entry.get("why")).trim(), MAX_WHY_LENGTH);
+			byId.put(id, new RankedSource(source, why.isEmpty() ? "No explanation given." : why, score));
+		}
 
-    private static int toScore(Object value) {
-        if (value instanceof Number n) {
-            return (int) Math.round(n.doubleValue());
-        }
-        try {
-            return (int) Math.round(Double.parseDouble(Json.asString(value)));
-        } catch (NumberFormatException e) {
-            return 0;
-        }
-    }
+		// Build the list in library order (so ties keep Primo's relevance order),
+		// adding any source the AI skipped with a score of 0.
+		List<RankedSource> ranked = new ArrayList<>();
+		candidates.forEach((id, source) -> ranked
+				.add(byId.getOrDefault(id, new RankedSource(source, "The AI didn't rate this source.", 0))));
 
-    // Strip HTML from abstracts.
-    static String cleanText(String text) {
-        if (text == null) {
-            return "";
-        }
-        return text.replaceAll("<[^>]+>", " ")
-                .replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
-                .replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ")
-                .replaceAll("\\s+", " ")
-                .trim();
-    }
+		ranked.sort(Comparator.comparingInt(RankedSource::score).reversed()); // stable sort
+		return ranked;
+	}
 
-    // Unify quotes, dashes, spaces.
-    private static String normalize(String text) {
-        return text.replaceAll("[‘’‛′]", "'")
-                .replaceAll("[“”‟″]", "\"")
-                .replaceAll("[‐-―−]", "-")
-                .replaceAll("\\s+", " ")
-                .trim()
-                .replaceAll("[.;,]+$", "");
-    }
+	private static int toScore(Object value) {
+		if (value instanceof Number n) {
+			return (int) Math.round(n.doubleValue());
+		}
+		try {
+			return (int) Math.round(Double.parseDouble(Json.asString(value)));
+		} catch (NumberFormatException e) {
+			return 0;
+		}
+	}
 
-    private static String stripOuterQuotes(String quote) {
-        String q = quote.trim();
-        while (q.length() > 1 && "\"'“”‘’".indexOf(q.charAt(0)) >= 0
-                && "\"'“”‘’".indexOf(q.charAt(q.length() - 1)) >= 0) {
-            q = q.substring(1, q.length() - 1).trim();
-        }
-        return q;
-    }
+	// Strip HTML from abstracts.
+	static String cleanText(String text) {
+		if (text == null) {
+			return "";
+		}
+		return text.replaceAll("<[^>]+>", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+				.replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ").replaceAll("\\s+", " ").trim();
+	}
 
-    private static RankingResult notEnough(String message, String model) {
-        return new RankingResult(false, List.of(), message, model);
-    }
+	private static String cut(String text, int max) {
+		return text.length() <= max ? text : text.substring(0, max).trim() + "…";
+	}
 
-    // ---------- mock mode (no Groq key) ----------
+	// ---------- mock mode (no Groq key) ----------
 
-    private static final Set<String> SKIP_WORDS = Set.of(
-            "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "is", "are", "be", "that",
-            "this", "with", "by", "it", "as", "can", "people", "more", "their", "they", "who", "have");
+	private static final Set<String> SKIP_WORDS = Set.of("the", "a", "an", "and", "or", "of", "to", "in", "on", "for",
+			"is", "are", "be", "that", "this", "with", "by", "it", "as", "can", "people", "more", "their", "they",
+			"who", "have");
 
-    // Mock: rank by keyword matches.
-    private static List<RankedSource> fakeAi(String reason, Map<String, Source> candidates) {
-        Set<String> keywords = new HashSet<>();
-        Matcher words = Pattern.compile("[a-z][a-z-]{2,}").matcher(reason.toLowerCase(Locale.ROOT));
-        while (words.find()) {
-            if (!SKIP_WORDS.contains(words.group())) {
-                keywords.add(words.group());
-            }
-        }
+	// Mock: score = 2 points per reason keyword found in the title + abstract.
+	private static List<RankedSource> fakeAi(String reason, Map<String, Source> candidates) {
+		Set<String> keywords = new HashSet<>();
+		Matcher words = Pattern.compile("[a-z][a-z-]{2,}").matcher(reason.toLowerCase(Locale.ROOT));
+		while (words.find()) {
+			if (!SKIP_WORDS.contains(words.group())) {
+				keywords.add(words.group());
+			}
+		}
 
-        List<RankedSource> picks = new ArrayList<>();
-        for (Source source : candidates.values()) {
-            String bestSentence = "";
-            int bestHits = 0;
-            // Split sentences and bullets.
-            for (String sentence : cleanText(source.abstractText()).split("(?<=[.!?])\\s+|\\s*•\\s*")) {
-                String lower = sentence.toLowerCase(Locale.ROOT);
-                int hits = (int) keywords.stream().filter(lower::contains).count();
-                if (hits > bestHits && sentence.length() >= MIN_QUOTE_LENGTH
-                        && sentence.length() <= MAX_QUOTE_LENGTH) {
-                    bestHits = hits;
-                    bestSentence = sentence;
-                }
-            }
-            if (bestHits >= 2 || (bestHits == 1 && keywords.size() == 1)) {
-                picks.add(new RankedSource(source, bestSentence,
-                        "Mock mode: this sentence mentions " + bestHits + " words from your reason.",
-                        Math.min(10, 4 + bestHits * 2)));
-            }
-        }
-        picks.sort(Comparator.comparingInt(RankedSource::score).reversed());
-        return picks.size() > TOP_N ? new ArrayList<>(picks.subList(0, TOP_N)) : picks;
-    }
+		List<RankedSource> ranked = new ArrayList<>();
+		for (Source source : candidates.values()) {
+			String text = (cleanText(source.title()) + " " + cleanText(source.abstractText())).toLowerCase(Locale.ROOT);
+			int hits = (int) keywords.stream().filter(text::contains).count();
+			ranked.add(new RankedSource(source,
+					"Mock mode: mentions " + hits + " word" + (hits == 1 ? "" : "s") + " from your reason.",
+					Math.min(10, hits * 2)));
+		}
+		ranked.sort(Comparator.comparingInt(RankedSource::score).reversed());
+		return ranked;
+	}
 }

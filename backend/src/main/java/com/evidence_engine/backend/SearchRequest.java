@@ -1,7 +1,7 @@
 package com.evidence_engine.backend;
 
 import com.evidence_engine.ai.QueryPlan;
-import com.evidence_engine.ai.Source;
+import com.evidence_engine.ai.RankedSource;
 
 import java.time.Instant;
 import java.util.List;
@@ -16,7 +16,7 @@ public record SearchRequest(
         String query,          // boolean search string from the AI
         String gmuSearchUrl,   // same search as a GMU library link
         String error,          // why it failed, if it did
-        List<Source> sources   // parsed library results
+        List<RankedSource> sources   // library results, strongest support first
 ) {
     public enum Status { PENDING, RUNNING, COMPLETED, FAILED }
     
@@ -30,7 +30,7 @@ public record SearchRequest(
                 null, null, message, null);
     }
     
-    public SearchRequest withSources(List<Source> sources) {
+    public SearchRequest withSources(List<RankedSource> sources) {
         return new SearchRequest(id, thesis, reason, status, createdAt,
                 query, gmuSearchUrl, error, sources);
     }

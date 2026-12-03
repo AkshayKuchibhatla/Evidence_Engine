@@ -1,5 +1,6 @@
 package com.evidence_engine.backend;
 
+import com.evidence_engine.ai.RankedSource;
 import com.evidence_engine.ai.Source;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
@@ -84,36 +85,43 @@ public class SearchRequestRepository {
                 .map(request -> request.withSources(findSources(id)));
     }
 
-    private List<Source> findSources(UUID requestId) {
+    private List<RankedSource> findSources(UUID requestId) {
         return jdbc.sql("""
-                SELECT title, authors, pub_year, journal, abstract_text, doi, link_url
+                SELECT title, authors, pub_year, journal, abstract_text, doi, link_url,
+                       support_score, support_reason
                 FROM search_sources
                 WHERE request_id = :id
                 ORDER BY sort_order
                 """)
                 .param("id", requestId)
-                .query((rs, rowNum) -> new Source(
-                        rs.getString("title"),
-                        rs.getString("authors"),
-                        rs.getString("pub_year"),
-                        rs.getString("journal"),
-                        rs.getString("abstract_text"),
-                        rs.getString("doi"),
-                        rs.getString("link_url")))
+                .query((rs, rowNum) -> new RankedSource(
+                        new Source(
+                                rs.getString("title"),
+                                rs.getString("authors"),
+                                rs.getString("pub_year"),
+                                rs.getString("journal"),
+                                rs.getString("abstract_text"),
+                                rs.getString("doi"),
+                                rs.getString("link_url")),
+                        rs.getString("support_reason"),
+                        rs.getInt("support_score")))   // NULL in old rows -> 0
                 .list();
     }
 
+    // sort_order stores the rank: 0 = #1 (strongest support)
     private void insertSources(SearchRequest request) {
         if (request.sources() == null) {
             return;
         }
         int order = 0;
-        for (Source source : request.sources()) {
+        for (RankedSource ranked : request.sources()) {
+            Source source = ranked.source();
             jdbc.sql("""
                     INSERT INTO search_sources
-                        (request_id, sort_order, title, authors, pub_year, journal, abstract_text, doi, link_url)
+                        (request_id, sort_order, title, authors, pub_year, journal, abstract_text, doi, link_url,
+                         support_score, support_reason)
                     VALUES (:requestId, :sortOrder, :title, :authors, :pubYear, :journal,
-                            :abstractText, :doi, :link)
+                            :abstractText, :doi, :link, :score, :why)
                     """)
                     .param("requestId", request.id())
                     .param("sortOrder", order++)
@@ -124,10 +132,12 @@ public class SearchRequestRepository {
                     .param("abstractText", cut(source.abstractText(), 100000), Types.VARCHAR)
                     .param("doi", cut(source.doi(), 500), Types.VARCHAR)
                     .param("link", cut(source.link(), 4000), Types.VARCHAR)
+                    .param("score", ranked.score())
+                    .param("why", cut(ranked.why(), 1000), Types.VARCHAR)
                     .update();
         }
     }
-    
+
     private static String cut(String text, int max) {
         return text == null || text.length() <= max ? text : text.substring(0, max);
     }

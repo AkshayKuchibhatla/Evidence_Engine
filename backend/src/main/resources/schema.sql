@@ -26,3 +26,6 @@ CREATE TABLE IF NOT EXISTS search_sources (
     link_url      VARCHAR(4000),
     FOREIGN KEY (request_id) REFERENCES search_requests (id) ON DELETE CASCADE
 );
+
+ALTER TABLE search_sources ADD COLUMN IF NOT EXISTS support_score  INT;
+ALTER TABLE search_sources ADD COLUMN IF NOT EXISTS support_reason VARCHAR(1000);
