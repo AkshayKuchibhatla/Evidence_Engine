@@ -7,12 +7,13 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.HashSet;
 
 /** Step 1: thesis + reason -> search terms (small fast model). Code builds the query. */
 public class QueryPlanner {
 
     public static final String DEFAULT_MODEL = "openai/gpt-oss-20b";
-
+    private static final int MAX_QUERIES = 4;
     private static final String INSTRUCTIONS = """
             You help college students search scholarly library databases.
             You will get an essay thesis and one reason that supports it.
@@ -65,7 +66,7 @@ public class QueryPlanner {
         this.model = model == null || model.isBlank() ? DEFAULT_MODEL : model;
     }
 
-    public QueryPlan plan(String thesis, String reason) {
+    public List<QueryPlan> plan(String thesis, String reason) {
         if (!groq.hasKey()) {
             return checkPlans(fakeAi(thesis, reason), "mock (set GROQ_API_KEY to use the AI)");
         }
